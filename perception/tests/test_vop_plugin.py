@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import threading
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -666,3 +667,272 @@ def test_the_one_shot_reply_reports_the_same_two_numbers(tmp_path):
     published = json.loads(node.publishers[0].messages[-1])
     assert published["count"] == result["count"]
     assert "latency_ms" in published
+
+
+# ── Source provenance ────────────────────────────────────────────────────────
+
+def _source_frame(sec, nanosec=1, width=200, frame_id=""):
+    msg = _FakeCompressedImage(frame_bytes(width, 100))
+    msg.header.stamp.sec = sec
+    msg.header.stamp.nanosec = nanosec
+    msg.header.frame_id = frame_id
+    return msg
+
+
+def _send_source_frame(node, msg):
+    published = node.publishers[0].messages
+    count = len(published)
+    node._image_cb(msg)
+    assert _wait_until(lambda: len(published) > count)
+    return json.loads(published[count])
+
+
+@pytest.fixture
+def source_stream(monkeypatch):
+    monkeypatch.setattr(vop_plugin.VideoObjectPerceptionPlugin,
+                        "_prefetch_vocabulary", lambda self: None)
+    plugin, executor = _plugin(model=_FakeModel())
+
+    def start(model=None, topic="/cam/rgb"):
+        if model is not None:
+            plugin._model = model
+        assert plugin.dispatch("vop", {"action": "start", "input_topic": topic,
+                                       "instance_id": "source"})["state"] == "running"
+        node = executor.nodes[0]
+        node._frame_interval = 0
+        return node
+
+    yield plugin, start
+    plugin.dispatch("vop", {"action": "stop"})
+
+
+def test_source_provenance_preserves_ros_header(source_stream):
+    _, start = source_stream
+    node = start()
+    payload = _send_source_frame(node, _source_frame(
+        1_987_654_321, 876_543_211, frame_id="camera_optical_frame"))
+
+    assert payload["source_stamp"] == {"sec": 1_987_654_321, "nanosec": 876_543_211}
+    assert all(type(value) is int for value in payload["source_stamp"].values())
+    assert payload["source_frame_id"] == "camera_optical_frame"
+    assert payload["source_topic"] == node.subscriptions[0].topic == "/cam/rgb"
+    assert payload["source_mode"] == "stream"
+    assert payload["source_clock_status"] == "ok"
+    assert payload["temporal_eligible"] is True
+    assert payload["frame_seq"] == 0
+    assert isinstance(payload["stream_id"], str) and payload["stream_id"]
+
+
+def test_source_provenance_reports_the_remapped_subscription(source_stream, monkeypatch):
+    plugin, start = source_stream
+    create_subscription = _FakeNode.create_subscription
+
+    def remapped_subscription(self, *args):
+        sub = create_subscription(self, *args)
+        sub.topic_name = "/robot/front/rgb"
+        return sub
+
+    monkeypatch.setattr(_FakeNode, "create_subscription", remapped_subscription)
+    node = start(topic="cam/rgb")
+    payload = _send_source_frame(node, _source_frame(10))
+    assert payload["source_topic"] == node.subscriptions[0].topic_name == "/robot/front/rgb"
+    assert node.subscriptions[0].topic == "cam/rgb"
+    assert node.publishers[0].topic == "cam/rgb/objects"
+    assert plugin.dispatch("vop", {"action": "info"})["topic_in"][0]["topic"] == "cam/rgb"
+
+
+class _BlockingFrameModel(_FakeModel):
+    def __init__(self):
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.widths = []
+
+    def infer(self, frame):
+        height, width = frame.shape[:2]
+        self.widths.append(width)
+        if width == 100:
+            self.entered.set()
+            assert self.release.wait(timeout=3)
+        rows = np.array([[[0, 0, width, height, 0.9, 0]]], dtype=np.float32)
+        return [rows], LetterboxMeta(1.0, 0, 0, width, height)
+
+
+def test_source_provenance_keeps_jpeg_and_header_together_when_replacing_queue(source_stream):
+    _, start = source_stream
+    model = _BlockingFrameModel()
+    node = start(model)
+    first = _source_frame(10, 11, width=100, frame_id="A")
+    last = _source_frame(11, 33, width=300, frame_id="C")
+    last.data = bytearray(last.data)
+    node._image_cb(first)
+    try:
+        assert model.entered.wait(timeout=3)
+        node._image_cb(_source_frame(9, 22, width=200, frame_id="B"))
+        node._image_cb(last)
+        first.header.stamp.sec = last.header.stamp.sec = 999
+        first.header.frame_id = last.header.frame_id = "changed"
+        last.data[:] = frame_bytes(400, 100)
+    finally:
+        model.release.set()
+
+    published = node.publishers[0].messages
+    assert _wait_until(lambda: len(published) >= 2)
+    before, after = map(json.loads, published)
+    assert model.widths == [100, 300]
+    assert before["objects"][0]["bbox"] == [0, 0, 100, 100]
+    assert after["objects"][0]["bbox"] == [0, 0, 300, 100]
+    assert [before["source_frame_id"], after["source_frame_id"]] == ["A", "C"]
+    assert before["source_stamp"] == {"sec": 10, "nanosec": 11}
+    assert after["source_stamp"] == {"sec": 11, "nanosec": 33}
+    assert before["stream_id"] == after["stream_id"]
+    assert [before["frame_seq"], after["frame_seq"]] == [0, 2]
+    assert before["temporal_eligible"] is True
+    # B never reaches inference, but its clock regression applies to C.
+    assert after["source_clock_status"] == "regressed"
+    assert after["temporal_eligible"] is False
+
+
+def test_source_provenance_advances_sequence_and_clock_through_fps_drops(
+        source_stream, monkeypatch):
+    _, start = source_stream
+    node = start()
+    node._frame_interval = 1
+    arrivals = iter((10.0, 10.5, 11.0))
+    monkeypatch.setattr(vop_plugin, "time", SimpleNamespace(
+        monotonic=lambda: next(arrivals), time=vop_plugin.time.time))
+
+    first = _send_source_frame(node, _source_frame(100))
+    node._image_cb(_source_frame(99))
+    last = _send_source_frame(node, _source_frame(101))
+
+    assert len(node.publishers[0].messages) == 2
+    assert [first["frame_seq"], last["frame_seq"]] == [0, 2]
+    assert last["source_clock_status"] == "regressed"
+    assert last["temporal_eligible"] is False
+
+
+def test_source_provenance_validates_stamps_and_latches_clock_regression(source_stream):
+    _, start = source_stream
+    node = start()
+    stamps = [
+        (0, 0, "unavailable"),
+        (100, 8, "ok"),
+        (300, 1_000_000_000, "unavailable"),
+        (300, -1, "unavailable"),
+        (100, 8, "ok"),
+        (100, 7, "regressed"),
+        (101, 0, "regressed"),
+        (0, 0, "regressed"),
+    ]
+    for seq, (sec, nanosec, status) in enumerate(stamps):
+        payload = _send_source_frame(node, _source_frame(sec, nanosec))
+        assert payload["source_stamp"] == {"sec": sec, "nanosec": nanosec}
+        assert payload["source_clock_status"] == status
+        assert payload["temporal_eligible"] is (status == "ok")
+        assert payload["frame_seq"] == seq
+
+
+def test_source_provenance_idempotent_start_preserves_id_and_restart_resets_clock(source_stream):
+    plugin, start = source_stream
+    old = start()
+    first = _send_source_frame(old, _source_frame(101))
+    assert _send_source_frame(old, _source_frame(99))["source_clock_status"] == "regressed"
+
+    assert start() is old
+    same = _send_source_frame(old, _source_frame(102))
+    assert same["stream_id"] == first["stream_id"]
+    assert same["frame_seq"] == 2
+    assert same["source_clock_status"] == "regressed"
+
+    assert plugin.dispatch("vop", {"action": "stop", "instance_id": "source"})["state"] == "idle"
+    assert old.destroyed
+    new = start()
+    assert new is not old
+    fresh = _send_source_frame(new, _source_frame(10))
+    assert fresh["stream_id"] != first["stream_id"]
+    assert fresh["frame_seq"] == 0
+    assert fresh["source_clock_status"] == "ok"
+    assert fresh["temporal_eligible"] is True
+
+
+def test_source_provenance_restart_isolates_inflight_and_queued_frames(source_stream, monkeypatch):
+    plugin, start = source_stream
+    model = _BlockingFrameModel()
+    old = start(model)
+    first = _send_source_frame(old, _source_frame(100, width=200))
+    worker = old._worker
+    join_worker = worker.join
+    old._image_cb(_source_frame(101, width=100))
+    try:
+        assert model.entered.wait(timeout=3)
+        old._image_cb(_source_frame(102, width=250))
+        # Simulate the existing stop join timing out while infer still runs.
+        monkeypatch.setattr(worker, "join", lambda timeout: None)
+        plugin.dispatch("vop", {"action": "stop", "instance_id": "source"})
+        assert worker.is_alive()
+        new = start(topic="/cam/other")
+        fresh = _send_source_frame(new, _source_frame(10, width=300, frame_id="new"))
+    finally:
+        model.release.set()
+        join_worker(timeout=3)
+
+    assert not worker.is_alive()
+    assert len(old.publishers[0].messages) == 1
+    assert model.widths == [200, 100, 300]
+    assert fresh["objects"][0]["bbox"] == [0, 0, 300, 100]
+    assert fresh["source_stamp"] == {"sec": 10, "nanosec": 1}
+    assert fresh["source_frame_id"] == "new"
+    assert fresh["source_topic"] == "/cam/other"
+    assert fresh["stream_id"] != first["stream_id"]
+    assert fresh["frame_seq"] == 0
+
+
+@pytest.mark.parametrize("action", ["recognize_by_photo", "recognize_by_url"])
+def test_source_provenance_one_shot_echo_does_not_borrow_ros_header(
+        source_stream, action, tmp_path, monkeypatch):
+    import plugins.image_input as image_input
+
+    plugin, start = source_stream
+    plugin._plugin_cfg["image_roots"] = [str(tmp_path)]
+    node = start(_FakeModel(rows=[[1, 1, 2, 2, 0.9, 0]]))
+    assert _send_source_frame(node, _source_frame(10))["temporal_eligible"] is True
+    args = {"action": action, "instance_id": "source"}
+    if action == "recognize_by_url":
+        monkeypatch.setattr(image_input, "fetch_url", lambda url, max_bytes: frame_bytes())
+        args["url"] = "https://example.com/scene.jpg"
+    else:
+        args["image_path"] = _write_frame(tmp_path)
+
+    reply = plugin.dispatch("vop", args)
+    assert reply["ok"] is True
+    published = node.publishers[0].messages
+    assert len(published) == 2
+    echo = json.loads(published[-1])
+    assert echo["objects"] == reply["objects"]
+    assert echo["count"] == reply["count"] == 1
+    assert echo["source_mode"] == "one_shot"
+    assert echo["source_clock_status"] == "unavailable"
+    assert echo["temporal_eligible"] is False
+    ros_fields = {"source_stamp", "source_frame_id", "source_topic", "stream_id", "frame_seq"}
+    assert ros_fields.isdisjoint(echo)
+    assert ros_fields.union({"source_mode", "source_clock_status", "temporal_eligible"}).isdisjoint(reply)
+
+
+def test_source_provenance_preserves_result_time_and_latency(source_stream, monkeypatch):
+    _, start = source_stream
+    node = start(_FakeModel(rows=[[100, 0, 200, 50, 0.9, 1]]))
+    wall_times = iter((2000.0, 2000.125, 2000.125))
+    monkeypatch.setattr(vop_plugin, "time", SimpleNamespace(
+        monotonic=vop_plugin.time.monotonic, time=lambda: next(wall_times)))
+
+    payload = _send_source_frame(node, _source_frame(123, 456))
+    assert payload["source_stamp"] == {"sec": 123, "nanosec": 456}
+    assert payload["timestamp"] == 2000.125
+    assert payload["latency_ms"] == 125
+    assert type(payload["latency_ms"]) is int
+    assert payload["count"] == 1
+    assert payload["objects"] == [
+        {"name": "door", "position": [0.5, -0.5], "confidence": 0.9,
+         "bbox": [100.0, 0.0, 200.0, 50.0], "color": "black gray neutral", "brightness": 0.0}
+    ]

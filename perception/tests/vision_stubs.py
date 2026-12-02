@@ -50,6 +50,7 @@ class _FakePublisher:
 class _FakeSubscription:
     def __init__(self, topic, callback, qos):
         self.topic = topic
+        self.topic_name = topic if topic.startswith("/") else f"/{topic}"
         self.callback = callback
         self.qos = qos
 
@@ -115,13 +116,10 @@ class _FakeString:
 
 
 class _FakeHeader:
-    """`stamp` is the only field anything here sets, but the attribute has to
-    exist: a publisher that stamps its outgoing frames (pose's overlay) would
-    otherwise fail inside its own try/except and publish nothing, which looks
-    like a disabled feature rather than a missing stub."""
+    """A ROS header starts with a zero Time and an empty frame ID."""
 
     def __init__(self):
-        self.stamp = 0
+        self.stamp = types.SimpleNamespace(sec=0, nanosec=0)
         self.frame_id = ""
 
 

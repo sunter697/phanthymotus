@@ -38,6 +38,8 @@ import os
 import queue
 import threading
 import time
+import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -375,6 +377,17 @@ TOOLS = [
 
 # ── ROS2 Node (one per instance/topic) ────────────────────────────────────────
 
+@dataclass(frozen=True)
+class _QueuedFrame:
+    data: bytes
+    source_stamp: tuple[int, int]
+    source_frame_id: str
+    source_topic: str
+    stream_id: str
+    frame_seq: int
+    source_clock_status: str
+
+
 class _VOPNode(Node):
     """Per-topic YOLO inference node."""
 
@@ -398,7 +411,13 @@ class _VOPNode(Node):
 
         self._pub = self.create_publisher(String, self._output_topic, _PUB_QOS)
         self._sub: Optional[object] = None
-        self._frame_queue: queue.Queue = queue.Queue(maxsize=1)
+        self._frame_queue: queue.Queue[_QueuedFrame] = queue.Queue(maxsize=1)
+        self._frame_lock = threading.Lock()
+        self._source_topic = ""
+        self._stream_id: Optional[str] = None
+        self._next_frame_seq = 0
+        self._last_valid_source_stamp: Optional[tuple[int, int]] = None
+        self._source_clock_regressed = False
         self._stop_event = threading.Event()
         self._worker: Optional[threading.Thread] = None
         self._last_inference_time = 0.0
@@ -431,11 +450,15 @@ class _VOPNode(Node):
         with self._lifecycle_lock:
             if self._running:
                 return self._status()
-            self._stop_event.clear()
+            # The plugin creates a new node on restart, with its own queue and event.
             if self._input_topic and self._sub is None:
-                self._sub = self.create_subscription(
-                    CompressedImage, self._input_topic, self._image_cb, _LOW_LAT_QOS
-                )
+                # An executor callback may arrive as soon as the subscription exists.
+                with self._frame_lock:
+                    self._sub = self.create_subscription(
+                        CompressedImage, self._input_topic, self._image_cb, _LOW_LAT_QOS
+                    )
+                    self._source_topic = self._sub.topic_name
+                    self._stream_id = uuid.uuid4().hex
                 self._worker = threading.Thread(target=self._inference_worker, daemon=True,
                                                 name=f"vop_worker_{self._input_topic}")
                 self._worker.start()
@@ -470,20 +493,46 @@ class _VOPNode(Node):
             return self._status()
 
     def _image_cb(self, msg: CompressedImage):
-        now = time.monotonic()
-        if now - self._last_inference_time < self._frame_interval:
-            return
-        self._last_inference_time = now
+        with self._frame_lock:
+            if self._stream_id is None or self._stop_event.is_set():
+                return
+            now = time.monotonic()
+            # Account for every received frame, including ones the FPS cap drops.
+            frame_seq = self._next_frame_seq
+            self._next_frame_seq += 1
+            stamp = msg.header.stamp
+            sec, nanosec = int(stamp.sec), int(stamp.nanosec)
+            source_stamp = (sec, nanosec)
+            valid_stamp = source_stamp != (0, 0) and 0 <= nanosec < 1_000_000_000
+            if valid_stamp:
+                if (self._last_valid_source_stamp is not None
+                        and source_stamp < self._last_valid_source_stamp):
+                    self._source_clock_regressed = True
+                self._last_valid_source_stamp = source_stamp
+
+            if now - self._last_inference_time < self._frame_interval:
+                return
+            self._last_inference_time = now
+            clock_status = "unavailable"
+            if self._source_clock_regressed:
+                clock_status = "regressed"
+            elif valid_stamp:
+                clock_status = "ok"
+            packet = _QueuedFrame(
+                data=bytes(msg.data), source_stamp=source_stamp,
+                source_frame_id=msg.header.frame_id, source_topic=self._source_topic,
+                stream_id=self._stream_id, frame_seq=frame_seq, source_clock_status=clock_status,
+            )
         # Drop old frame if queue full (no backpressure)
         try:
-            self._frame_queue.put_nowait(msg.data)
+            self._frame_queue.put_nowait(packet)
         except queue.Full:
             try:
                 self._frame_queue.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._frame_queue.put_nowait(msg.data)
+                self._frame_queue.put_nowait(packet)
             except queue.Full:
                 pass
 
@@ -493,13 +542,15 @@ class _VOPNode(Node):
 
         while not self._stop_event.is_set():
             try:
-                jpeg_bytes = self._frame_queue.get(timeout=1.0)
+                packet = self._frame_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
+            if self._stop_event.is_set():
+                break
             started = time.time()
             try:
                 frame = cv2.imdecode(
-                    np.frombuffer(jpeg_bytes, np.uint8), cv2.IMREAD_COLOR
+                    np.frombuffer(packet.data, np.uint8), cv2.IMREAD_COLOR
                 )
                 if frame is None:
                     continue
@@ -508,7 +559,7 @@ class _VOPNode(Node):
                     outputs, meta, self._confidence
                 )
                 objects = self._extract_objects(boxes, scores, classes, frame)
-                self._publish_objects(objects, started)
+                self._publish_objects(objects, started, packet=packet)
             except Exception as e:
                 log.error(f"[vop] inference error: {e}", exc_info=True)
 
@@ -555,11 +606,13 @@ class _VOPNode(Node):
         return objects
 
     def publish_objects(self, objects: list, started: Optional[float] = None):
-        """Publish a detection payload. Used by the stream worker and by
-        the one-shot photo actions, so both emit the same thing."""
+        """Echo a one-shot detection on this node's output topic."""
         self._publish_objects(objects, started)
 
-    def _publish_objects(self, objects: list, started: Optional[float] = None):
+    def _publish_objects(self, objects: list, started: Optional[float] = None, *,
+                         packet: Optional[_QueuedFrame] = None):
+        if packet is not None and self._stop_event.is_set():
+            return
         self._detect_count += 1
         # `count` and `latency_ms` follow plugins/face.py: a consumer should not
         # have to len() the list to know whether anything was seen, and latency
@@ -576,6 +629,18 @@ class _VOPNode(Node):
             # arrival: queue wait is a function of the fps cap, not of how long
             # detection takes, and mixing them makes the number unreadable.
             payload["latency_ms"] = int((time.time() - started) * 1000)
+        if packet is None:
+            payload.update(source_mode="one_shot", source_clock_status="unavailable",
+                           temporal_eligible=False)
+        else:
+            sec, nanosec = packet.source_stamp
+            payload.update(
+                source_stamp={"sec": sec, "nanosec": nanosec},
+                source_frame_id=packet.source_frame_id, source_topic=packet.source_topic,
+                stream_id=packet.stream_id, frame_seq=packet.frame_seq, source_mode="stream",
+                source_clock_status=packet.source_clock_status,
+                temporal_eligible=packet.source_clock_status == "ok",
+            )
         msg = String()
         msg.data = json.dumps(payload, ensure_ascii=False)
         self._pub.publish(msg)

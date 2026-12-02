@@ -3271,6 +3271,32 @@ and six buckets cannot answer "is the room getting darker".
 trimmed and a card whose detector has stopped working look identical from
 downstream, so the level has to be visible from outside.
 
+### VOP Source Provenance
+
+The ROS detection payload keeps `timestamp` as the Unix time when VOP creates
+the result. For `source_mode: "stream"`, `source_stamp` (`sec` and `nanosec` as
+integers) and `source_frame_id` come from the header of the image used for
+inference. The header stamp may come from a source other than the camera's
+physical exposure clock. `source_topic` is the actual ROS subscription topic
+after namespace resolution and remapping.
+
+`stream_id` identifies one running stream. An idempotent start preserves it,
+and a start after stop creates a new one. `frame_seq` counts received images
+from zero within each stream, so FPS limiting and queue replacement can leave
+gaps in published results.
+
+`source_clock_status` is `ok` for a valid stamp, or `unavailable` for a preserved
+zero or invalid stamp. If a valid stamp is earlier than the previous valid
+stamp, that frame and all later frames in the stream report `regressed`. A new
+stream resets the clock history. The JSON boolean `temporal_eligible` is true
+only for `ok`. It describes basic timestamp validity and ordering. Clock
+synchronization and unique frame matching require separate verification.
+
+Photo and URL echoes on ROS carry `source_mode: "one_shot"`,
+`source_clock_status: "unavailable"`, and `temporal_eligible: false`. These
+echoes omit the other five source fields. The MCP replies keep their existing
+shape.
+
 ### visual_depth outputs metres — this file used to say otherwise
 
 Every payload is in **metres**, with `"scale": "metric"` and `"unit": "m"`.
